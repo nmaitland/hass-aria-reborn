@@ -19,6 +19,7 @@
         "title": "Aria Reborn",
         "menu_options": {
           "units": "Display units",
+          "matching": "Uncertain weigh-ins and scales",
           "pair": "Pair a scale",
           "adapters": "Wi-Fi adapters",
           "erase": "Erase weigh-ins"
@@ -74,6 +75,18 @@
       "pair_ready": {
         "title": "Put the scale in setup mode",
         "description": "1. Take one battery out of the scale and wait 10 seconds.\n2. Put the battery back. The display shows **HI :)**, a version number, then **SETUP ACTIVE**.\n3. If it shows a weight or an error instead, step on the scale once; that makes it forget its old Wi-Fi settings.\n\nWhen the scale shows **SETUP ACTIVE**, select **Submit**. Home Assistant will find the scale and connect it to **{network}**. This takes up to two minutes."
+      },
+      "matching": {
+        "title": "Uncertain weigh-ins and scales",
+        "description": "A weigh-in that might not be the person it looks like is held until someone says whose it was.",
+        "data": {
+          "notify_action": "Ask with this notify action",
+          "allow_new_scales": "Accept other scales"
+        },
+        "data_description": {
+          "notify_action": "For example notify.mobile_app_my_phone. Leave empty to use the Assign measurement action instead.",
+          "allow_new_scales": "The first scale is accepted by itself. Turn this on to add another one, or if yours is refused after being set up again, then turn it off."
+        }
       }
     },
     "progress": {
@@ -82,7 +95,8 @@
     "error": {
       "ssid_required": "Enter the network name.",
       "nothing_selected": "Choose at least one person or the scale.",
-      "confirm_required": "Turn on “I understand this can't be undone” to confirm."
+      "confirm_required": "Turn on “I understand this can't be undone” to confirm.",
+      "unknown_notify_action": "Enter an existing notify action, such as notify.mobile_app_my_phone."
     },
     "abort": {
       "bridge_not_found": "The Aria Reborn Wi-Fi Bridge app isn't running. Install and start it from Apps (see the README), or use the laptop script in the repository's tools folder to pair the scale.",
@@ -214,6 +228,32 @@
       },
       "abort": {
         "reconfigure_successful": "The profile was updated. The scale picks up the change on its next upload."
+      }
+    }
+  },
+  "services": {
+    "assign_measurement": {
+      "name": "Assign measurement",
+      "description": "Credits an uncertain weigh-in to a person.",
+      "fields": {
+        "measurement_id": {
+          "name": "Measurement ID",
+          "description": "From the aria_reborn_measurement event."
+        },
+        "profile": {
+          "name": "Person",
+          "description": "The name of their user profile."
+        }
+      }
+    },
+    "dismiss_measurement": {
+      "name": "Dismiss measurement",
+      "description": "Records that an uncertain weigh-in was someone else's.",
+      "fields": {
+        "measurement_id": {
+          "name": "Measurement ID",
+          "description": "From the aria_reborn_measurement event."
+        }
       }
     }
   }

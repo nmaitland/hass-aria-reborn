@@ -40,9 +40,11 @@ from .bridge_client import (
     BridgeUnavailable,
 )
 from .const import (
+    CONF_ALLOW_NEW_SCALES,
     CONF_BIRTH_DATE,
     CONF_GENDER,
     CONF_HEIGHT_MM,
+    CONF_NOTIFY_ACTION,
     CONF_SCALE_NAME,
     CONF_SCALE_UNIT,
     CONF_USER_ID,
@@ -232,7 +234,7 @@ class AriaRebornOptionsFlow(OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Choose what to do."""
         return self.async_show_menu(
-            step_id="init", menu_options=["units", "pair", "adapters", "erase"]
+            step_id="init", menu_options=["units", "matching", "pair", "adapters", "erase"]
         )
 
     async def async_step_units(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -241,6 +243,40 @@ class AriaRebornOptionsFlow(OptionsFlow):
             return self.async_create_entry(data={**self.config_entry.options, **user_input})
         current = self.config_entry.options.get(CONF_SCALE_UNIT, DEFAULT_SCALE_UNIT)
         return self.async_show_form(step_id="units", data_schema=_unit_schema(current))
+
+    async def async_step_matching(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose how to ask about uncertain weigh-ins, and which scales to accept."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            target = user_input.get(CONF_NOTIFY_ACTION, "").strip()
+            if target and not (
+                target.startswith("notify.")
+                and self.hass.services.has_service("notify", target.removeprefix("notify."))
+            ):
+                errors[CONF_NOTIFY_ACTION] = "unknown_notify_action"
+            else:
+                return self.async_create_entry(
+                    data={
+                        **self.config_entry.options,
+                        CONF_NOTIFY_ACTION: target,
+                        CONF_ALLOW_NEW_SCALES: user_input[CONF_ALLOW_NEW_SCALES],
+                    }
+                )
+        schema = vol.Schema(
+            {
+                vol.Optional(CONF_NOTIFY_ACTION): TextSelector(),
+                vol.Required(CONF_ALLOW_NEW_SCALES, default=False): BooleanSelector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="matching",
+            data_schema=self.add_suggested_values_to_schema(
+                schema, user_input or self.config_entry.options
+            ),
+            errors=errors,
+        )
 
     async def async_step_adapters(
         self, user_input: dict[str, Any] | None = None

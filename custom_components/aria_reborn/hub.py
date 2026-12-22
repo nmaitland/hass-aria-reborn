@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
+import hashlib
 import logging
+from statistics import median
 import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    ACTION_ASSIGN,
+    ACTION_DISMISS,
+    ATTR_MEASUREMENT_ID,
+    CONF_ALLOW_NEW_SCALES,
     CONF_BIRTH_DATE,
     CONF_GENDER,
     CONF_HEIGHT_MM,
+    CONF_NOTIFY_ACTION,
     CONF_SCALE_NAME,
     CONF_SCALE_UNIT,
     CONF_USER_ID,
@@ -27,6 +36,9 @@ from .const import (
     DEFAULT_SCALE_UNIT,
     DOMAIN,
     EVENT_MEASUREMENT,
+    MAX_PENDING,
+    MAX_SEEN,
+    NOTIFICATION_ACTION_EVENT,
     SCALE_UNITS,
     SIGNAL_ERASED,
     SIGNAL_NEW_SCALE,
@@ -36,6 +48,14 @@ from .const import (
     profile_device_id,
     signal_profile_update,
     signal_scale_update,
+)
+from .matching import (
+    HISTORY_LENGTH,
+    NEAR_WEIGHT_G,
+    Decision,
+    History,
+    Status,
+    decide,
 )
 from .protocol import Gender, Measurement, ScaleUser, UploadRequest, build_upload_response
 
@@ -109,6 +129,20 @@ def profile_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, dict[st
     return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.profiles")
 
 
+def readings_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
+    """Storage for known scales, handled measurements and open questions."""
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.readings", private=True)
+
+
+def measurement_key(mac: str, measurement: Measurement) -> str:
+    """Identify a measurement, so one the scale sends again is recognized.
+
+    The timestamp is the scale's own, which doesn't change between attempts.
+    """
+    raw = f"{mac}|{measurement.timestamp}|{measurement.weight_g}|{measurement.impedance}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 class AriaHub:
     """Receives uploads from scales and fans them out to entities."""
 
@@ -128,6 +162,12 @@ class AriaHub:
         self._last_weights: dict[str, dict[str, Any]] = {}
         self._dirty = False
         self._checkin_waiters: list[tuple[str, asyncio.Future[str]]] = []
+        self._readings_store = readings_store(hass, entry.entry_id)
+        self._readings_dirty = False
+        # MAC address -> the code the scale signs its uploads with.
+        self._scales: dict[str, str | None] = {}
+        self._seen: list[str] = []
+        self.pending: dict[str, dict[str, Any]] = {}
 
     async def async_load(self) -> None:
         """Load stored profile weights."""
@@ -140,12 +180,47 @@ class AriaHub:
             if (last := stored.get(p.subentry_id))
             and last.get("profile_weight_g") == p.initial_weight_g
         }
+        readings = await self._readings_store.async_load() or {}
+        self._scales = {mac: None for mac in self.known_scales} | readings.get("scales", {})
+        self._seen = readings.get("seen", [])
+        self.pending = readings.get("pending", {})
 
     async def async_unload(self) -> None:
         """Write out learned weights before the entry goes away."""
         if self._dirty:
             await self._store.async_save(self._last_weights)
             self._dirty = False
+        if self._readings_dirty:
+            await self._readings_store.async_save(self._readings_to_save())
+
+    @callback
+    def _save_readings(self) -> None:
+        self._readings_dirty = True
+        self._readings_store.async_delay_save(self._readings_to_save, 1)
+
+    @callback
+    def _readings_to_save(self) -> dict[str, Any]:
+        self._readings_dirty = False
+        return {"scales": self._scales, "seen": self._seen, "pending": self.pending}
+
+    @callback
+    def async_authorize_scale(self, mac: str, auth_code: str | None) -> bool:
+        """Accept the first scale seen, and after that only known ones.
+
+        ``auth_code`` is None for a registration, after which the scale may use
+        a new code.
+        """
+        allow_new = self.entry.options.get(CONF_ALLOW_NEW_SCALES, False)
+        if mac not in self._scales:
+            if self._scales and not allow_new:
+                return False
+        elif auth_code is not None and self._scales[mac] not in (None, auth_code):
+            if not allow_new:
+                return False
+        if mac not in self._scales or self._scales[mac] != auth_code:
+            self._scales[mac] = auth_code
+            self._save_readings()
+        return True
 
     def expected_weight_g(self, profile: Profile) -> int:
         """The weight the scale should expect from a person."""
@@ -187,6 +262,13 @@ class AriaHub:
             or (include_scales and entity.config_subentry_id is None)
         ]
 
+        erased_ids = {p.user_id for p in self.profiles.values() if p.subentry_id in subentry_ids}
+        self.pending = {
+            key: item
+            for key, item in self.pending.items()
+            if not include_scales and not erased_ids.issuperset(item["candidates"])
+        }
+        self._save_readings()
         for subentry_id in subentry_ids:
             self._last_weights.pop(subentry_id, None)
         await self._store.async_save(self._last_weights)
@@ -265,38 +347,29 @@ class AriaHub:
         self.async_ensure_scale(mac, request.firmware_version)
 
         latest = Reading(None, None)
-        latest_per_profile: dict[str, Reading] = {}
-        for measurement in request.measurements:
+        # Oldest first, so each person's history grows in order.
+        for measurement in sorted(request.measurements, key=lambda m: m.timestamp):
+            key = measurement_key(mac, measurement)
+            if key in self._seen:
+                _LOGGER.debug("Ignoring measurement %s, which was sent before", key)
+                continue
+            self._seen = [*self._seen, key][-MAX_SEEN:]
+            self._save_readings()
             measured_at = datetime.fromtimestamp(request.measured_at(measurement, now), UTC)
-            profile = self.profiles.get(measurement.user_id) if measurement.user_id else None
-            self.hass.bus.async_fire(
-                EVENT_MEASUREMENT,
-                {
-                    "mac": mac,
-                    "user": profile.name if profile else None,
-                    "profile_id": profile.subentry_id if profile else None,
-                    "weight_kg": measurement.weight_kg,
-                    "body_fat_percent": measurement.body_fat_percent,
-                    "impedance": measurement.impedance,
-                    "measured_at": measured_at.isoformat(),
-                },
-            )
             _keep_newest(latest, measurement, measured_at)
-            if profile is not None:
-                _keep_newest(
-                    latest_per_profile.setdefault(profile.subentry_id, Reading(None, None)),
-                    measurement,
-                    measured_at,
-                )
-            elif measurement.user_id:
-                _LOGGER.warning(
-                    "Weigh-in for unknown user id %s recorded as a guest",
-                    measurement.user_id,
-                )
 
-        for subentry_id, reading in latest_per_profile.items():
-            self._remember_weight(subentry_id, reading)
-            async_dispatcher_send(self.hass, signal_profile_update(subentry_id), reading)
+            decision = decide(
+                measurement.weight_g,
+                measurement.impedance,
+                self._histories(measured_at.timestamp()),
+                measurement.user_id or None,
+            )
+            if decision.status is Status.ACCEPTED:
+                self._accept(key, mac, measurement, measured_at, self.profiles[decision.user_id])
+                continue
+            self._fire(key, mac, measurement, measured_at, decision.status, None)
+            if decision.status is Status.PENDING:
+                self._ask(key, mac, measurement, measured_at, decision)
 
         scale_reading = ScaleReading(
             measurement=latest.measurement,
@@ -314,21 +387,189 @@ class AriaHub:
             users=self.scale_users(dt_util.now().date()),
         )
 
+    def _histories(self, at: float) -> dict[int, History]:
+        """Each person's recent weigh-ins, as of a moment."""
+        histories = {}
+        for profile in self.profiles.values():
+            last = self._last_weights.get(profile.subentry_id)
+            if last is None:
+                histories[profile.user_id] = History([profile.initial_weight_g])
+                continue
+            histories[profile.user_id] = History(
+                last.get("weights_g") or [last["weight_g"]],
+                last.get("impedances") or [],
+                max(0.0, (at - last["measured_at"]) / 86400),
+            )
+        return histories
+
     @callback
-    def _remember_weight(self, subentry_id: str, reading: Reading) -> None:
-        assert reading.measurement is not None and reading.measured_at is not None
-        previous = self._last_weights.get(subentry_id)
-        timestamp = reading.measured_at.timestamp()
-        if previous and previous["measured_at"] >= timestamp:
-            return
-        profile = next(p for p in self.profiles.values() if p.subentry_id == subentry_id)
-        self._last_weights[subentry_id] = {
-            "weight_g": reading.measurement.weight_g,
-            "measured_at": timestamp,
+    def _fire(
+        self,
+        key: str,
+        mac: str,
+        measurement: Measurement,
+        measured_at: datetime,
+        status: Status,
+        profile: Profile | None,
+    ) -> None:
+        # The scale works out body fat for the person it recognized, so it only
+        # applies to them.
+        recognized = profile is not None and profile.user_id == measurement.user_id
+        self.hass.bus.async_fire(
+            EVENT_MEASUREMENT,
+            {
+                ATTR_MEASUREMENT_ID: key,
+                "status": status.value,
+                "mac": mac,
+                "user": profile.name if profile else None,
+                "profile_id": profile.subentry_id if profile else None,
+                "weight_kg": measurement.weight_kg,
+                "body_fat_percent": measurement.body_fat_percent if recognized else None,
+                "impedance": measurement.impedance,
+                "measured_at": measured_at.isoformat(),
+            },
+        )
+
+    @callback
+    def _accept(
+        self,
+        key: str,
+        mac: str,
+        measurement: Measurement,
+        measured_at: datetime,
+        profile: Profile,
+    ) -> None:
+        """Credit a measurement to a person."""
+        if self._remember_weight(profile, measurement, measured_at):
+            shown = measurement
+            if measurement.user_id != profile.user_id:
+                shown = replace(measurement, user_id=0, fat1=0, fat2=0)
+            async_dispatcher_send(
+                self.hass, signal_profile_update(profile.subentry_id), Reading(shown, measured_at)
+            )
+        self._fire(key, mac, measurement, measured_at, Status.ACCEPTED, profile)
+
+    @callback
+    def _remember_weight(
+        self, profile: Profile, measurement: Measurement, measured_at: datetime
+    ) -> bool:
+        """Add to a person's history; True if this is their newest weigh-in."""
+        previous = self._last_weights.get(profile.subentry_id, {})
+        weights = list(previous.get("weights_g") or [])
+        impedances = list(previous.get("impedances") or [])
+        usual = median(weights) if weights else profile.initial_weight_g
+        if abs(measurement.weight_g - usual) > NEAR_WEIGHT_G:
+            # Someone confirmed a real change, so compare with the new weight.
+            weights, impedances = [], []
+        weights = [*weights, measurement.weight_g][-HISTORY_LENGTH:]
+        if measurement.impedance > 0:
+            impedances = [*impedances, measurement.impedance][-HISTORY_LENGTH:]
+
+        timestamp = measured_at.timestamp()
+        newest = not previous or previous["measured_at"] < timestamp
+        self._last_weights[profile.subentry_id] = {
+            "weight_g": measurement.weight_g if newest else previous["weight_g"],
+            "measured_at": timestamp if newest else previous["measured_at"],
             "profile_weight_g": profile.initial_weight_g,
+            "weights_g": weights,
+            "impedances": impedances,
         }
         self._dirty = True
         self._store.async_delay_save(self._data_to_save, 1)
+        return newest
+
+    @callback
+    def _ask(
+        self,
+        key: str,
+        mac: str,
+        measurement: Measurement,
+        measured_at: datetime,
+        decision: Decision,
+    ) -> None:
+        """Keep an uncertain weigh-in until someone says whose it is."""
+        self.pending[key] = {
+            "mac": mac,
+            "measurement": asdict(measurement),
+            "measured_at": measured_at.isoformat(),
+            "candidates": list(decision.candidates),
+        }
+        while len(self.pending) > MAX_PENDING:
+            self.pending.pop(next(iter(self.pending)))
+        self._save_readings()
+
+        target = self.entry.options.get(CONF_NOTIFY_ACTION, "")
+        if not target:
+            _LOGGER.info("Not sure whose weigh-in %s is; assign it with an action", key)
+            return
+        people = [self.profiles[uid] for uid in decision.candidates]
+        when = dt_util.as_local(measured_at).strftime("%H:%M")
+        actions = [
+            {"action": f"{ACTION_ASSIGN}|{key}|{p.user_id}", "title": f"Yes, {p.name}"}
+            for p in people
+        ]
+        actions.append({"action": f"{ACTION_DISMISS}|{key}", "title": "Someone else"})
+        self.entry.async_create_background_task(
+            self.hass,
+            self._async_notify(
+                target,
+                {
+                    "title": "Whose weigh-in was this?",
+                    "message": f"{measurement.weight_kg:.1f} kg at {when}.",
+                    "data": {"tag": f"aria_reborn_{key}", "actions": actions},
+                },
+            ),
+            "aria_reborn notification",
+        )
+
+    async def _async_notify(self, target: str, data: dict[str, Any]) -> None:
+        domain, _, service = target.partition(".")
+        try:
+            await self.hass.services.async_call(domain, service, data, blocking=True)
+        except Exception:
+            _LOGGER.exception("Could not send a notification with %s", target)
+
+    @callback
+    def async_listen_for_answers(self) -> Callable[[], None]:
+        """Handle the buttons on notifications."""
+
+        @callback
+        def answered(event: Event) -> None:
+            action, *args = str(event.data.get("action", "")).split("|")
+            try:
+                if action == ACTION_ASSIGN and len(args) == 2:
+                    self.async_assign(args[0], int(args[1]))
+                elif action == ACTION_DISMISS and len(args) == 1:
+                    self.async_dismiss(args[0])
+            except (ServiceValidationError, ValueError) as err:
+                _LOGGER.warning("Could not use the answer about a weigh-in: %s", err)
+
+        return self.hass.bus.async_listen(NOTIFICATION_ACTION_EVENT, answered)
+
+    @callback
+    def _take_pending(self, key: str) -> tuple[str, Measurement, datetime]:
+        if (item := self.pending.pop(key, None)) is None:
+            raise ServiceValidationError(f"There is no open question about weigh-in {key}")
+        self._save_readings()
+        return (
+            item["mac"],
+            Measurement(**item["measurement"]),
+            datetime.fromisoformat(item["measured_at"]),
+        )
+
+    @callback
+    def async_assign(self, key: str, user_id: int) -> None:
+        """Credit an uncertain weigh-in to a person."""
+        if (profile := self.profiles.get(user_id)) is None:
+            raise ServiceValidationError("That person has no user profile")
+        mac, measurement, measured_at = self._take_pending(key)
+        self._accept(key, mac, measurement, measured_at, profile)
+
+    @callback
+    def async_dismiss(self, key: str) -> None:
+        """Record that an uncertain weigh-in was someone else's."""
+        mac, measurement, measured_at = self._take_pending(key)
+        self._fire(key, mac, measurement, measured_at, Status.DISMISSED, None)
 
     @callback
     def _data_to_save(self) -> dict[str, dict[str, Any]]:

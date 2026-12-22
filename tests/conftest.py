@@ -23,14 +23,16 @@ def make_upload(
     scale_timestamp: int = 1_700_000_000,
     battery: int = 87,
     firmware: int = 39,
+    mac: bytes = MAC,
+    auth_code: bytes = bytes(range(16)),
 ) -> bytes:
     """Build an upload request the way the scale does."""
     body = struct.pack(
         "<II6s16sIIII",
         3,
         battery,
-        MAC,
-        bytes(range(16)),
+        mac,
+        auth_code,
         firmware,
         33,
         scale_timestamp,

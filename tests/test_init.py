@@ -60,6 +60,11 @@ async def _setup(
     return entry
 
 
+def _scale_device(hass: HomeAssistant, entry: MockConfigEntry) -> dr.DeviceEntry | None:
+    devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+    return next((d for d in devices if (DOMAIN, SCALE_MAC) in d.identifiers), None)
+
+
 def _users_in_response(body: bytes) -> list[tuple[int, str, int, int]]:
     """Return (user id, name, min weight, max weight) for each user sent."""
     count = struct.unpack_from("<I", body, 7)[0]
@@ -173,7 +178,7 @@ async def test_guest_upload(hass: HomeAssistant, hass_client_no_auth) -> None:
     assert struct.unpack_from("<IBB", body)[1:] == (0, 0x32)  # pounds, configured
     await hass.async_block_till_done()
 
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, SCALE_MAC)})
+    device = _scale_device(hass, entry)
     assert device is not None
     assert device.name == "Aria 0A1B2C"
     assert device.sw_version == "39"
@@ -240,7 +245,7 @@ async def test_profiles(hass: HomeAssistant, hass_client_no_auth) -> None:
     assert hass.states.get("sensor.sam_body_fat").state == "27.1"
     # The scale's own sensor shows the newest weigh-in, whoever it was.
     assert hass.states.get("sensor.aria_0a1b2c_latest_weight").state == "83.1"
-    assert [e.data["user"] for e in events] == ["Erik", "Sam", None]
+    assert [e.data["user"] for e in events] == [None, "Sam", "Erik"]  # oldest first
 
     # The weight windows follow the new weigh-ins.
     assert _users_in_response(body) == [
@@ -266,7 +271,7 @@ async def test_profiles(hass: HomeAssistant, hass_client_no_auth) -> None:
 
 
 async def test_register_and_validate(hass: HomeAssistant, hass_client_no_auth) -> None:
-    await _setup(hass)
+    entry = await _setup(hass)
     client = await hass_client_no_auth()
 
     response = await client.get(
@@ -275,7 +280,7 @@ async def test_register_and_validate(hass: HomeAssistant, hass_client_no_auth) -
     )
     assert response.status == 200
     await hass.async_block_till_done()
-    assert dr.async_get(hass).async_get_device(identifiers={(DOMAIN, SCALE_MAC)})
+    assert _scale_device(hass, entry)
     assert hass.states.get("sensor.aria_0a1b2c_battery") is not None
 
     response = await client.get("/scale/validate")

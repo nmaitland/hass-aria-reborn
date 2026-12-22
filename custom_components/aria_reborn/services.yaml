@@ -1,0 +1,16 @@
+assign_measurement:
+  fields:
+    measurement_id:
+      required: true
+      selector:
+        text:
+    profile:
+      required: true
+      selector:
+        text:
+dismiss_measurement:
+  fields:
+    measurement_id:
+      required: true
+      selector:
+        text:

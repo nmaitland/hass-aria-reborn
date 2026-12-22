@@ -88,7 +88,7 @@ async def test_erase(hass: HomeAssistant, hass_client_no_auth) -> None:
     now = int(time.time())
     upload = make_upload(
         [
-            (2, 500, 95_000, now - 30, 1, 22_400, 900, 22_500),  # Erik
+            (2, 500, 83_500, now - 30, 1, 22_400, 900, 22_500),  # Erik
             (2, 610, 59_400, now - 600, 2, 27_100, 900, 27_000),  # Sam
         ],
         scale_timestamp=now,
@@ -98,7 +98,7 @@ async def test_erase(hass: HomeAssistant, hass_client_no_auth) -> None:
     for entity_id in ("sensor.erik_weight", "sensor.sam_weight", SCALE_WEIGHT):
         _import_weights(hass, entity_id)
     await async_wait_recording_done(hass)
-    assert "95.0" in await _history(hass, "sensor.erik_weight")
+    assert "83.5" in await _history(hass, "sensor.erik_weight")
     assert {"sensor.erik_weight", "sensor.sam_weight", SCALE_WEIGHT} <= await _statistic_ids(hass)
 
     erik, sam = (

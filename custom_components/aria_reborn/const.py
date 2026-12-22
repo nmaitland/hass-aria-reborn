@@ -31,6 +31,23 @@ def signal_scale_update(mac: str) -> str:
 
 SUBENTRY_PROFILE: Final = "profile"
 
+# Accept scales other than those already known, or a known one that was reset.
+CONF_ALLOW_NEW_SCALES: Final = "allow_new_scales"
+# A notify action ("notify.mobile_app_x") to ask about uncertain weigh-ins.
+CONF_NOTIFY_ACTION: Final = "notify_action"
+
+ATTR_MEASUREMENT_ID: Final = "measurement_id"
+ATTR_PROFILE: Final = "profile"
+SERVICE_ASSIGN: Final = "assign_measurement"
+SERVICE_DISMISS: Final = "dismiss_measurement"
+
+NOTIFICATION_ACTION_EVENT: Final = "mobile_app_notification_action"
+ACTION_ASSIGN: Final = "ARIA_REBORN_ASSIGN"
+ACTION_DISMISS: Final = "ARIA_REBORN_DISMISS"
+
+MAX_SEEN: Final = 200
+MAX_PENDING: Final = 20
+
 CONF_USER_ID: Final = "user_id"
 CONF_SCALE_NAME: Final = "scale_name"
 CONF_BIRTH_DATE: Final = "birth_date"

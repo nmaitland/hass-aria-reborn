@@ -1,5 +1,10 @@
 # Aria Reborn
 
+> A modified copy of [domesticatedviking/hass-aria-reborn](https://github.com/domesticatedviking/hass-aria-reborn)
+> (MIT license). It adds: checking whose weigh-in it was, asking when unsure,
+> ignoring repeated uploads, and accepting only your own scale on your own
+> network. The two apps are unchanged.
+
 A Home Assistant integration that keeps the **1st generation Fitbit Aria**
 Wi-Fi scale working without Fitbit's servers. Weigh-ins go straight to Home
 Assistant and stay on your network.
@@ -178,15 +183,46 @@ count as a guest.
 
 **How the scale tells people apart:** it uses weight. A weigh-in within
 4 kg (about 9 lb) of a person's last weigh-in is credited to them, and
-Aria Reborn moves that window as their weight changes. Two people whose
-weights are within a few kilograms of each other may be mixed up, and a
-weigh-in that fits nobody is recorded as a guest. If the scale stops
-recognizing someone (after a big weight change, for example), edit their
-profile (⋮ → **Reconfigure**) and enter their current weight.
+Aria Reborn moves that window as their weight changes.
 
-Each weigh-in also fires an `aria_reborn_measurement` event with the person's
-name (`user`, or `null` for guests), so you can build automations or log guest
-weigh-ins yourself.
+**How Aria Reborn checks:** a visitor of similar weight would pass as you, so
+each weigh-in is compared with your last 7 accepted ones, by weight and by
+impedance (once there are 3 to compare with):
+
+| Status | When | What happens |
+| --- | --- | --- |
+| `accepted` | Within 2 kg of the median, and impedance within 15% | Updates the person's sensors, even if the scale said guest |
+| `pending` | One of them doesn't fit, or it could be two people | Held until someone answers |
+| `guest` | Fits nobody | Only the scale's own sensors change |
+| `dismissed` | You answered "Someone else" | Nothing |
+
+A weigh-in the scale credited to someone is never dropped without asking. If
+you were away for over 14 days, a change of up to 8 kg is asked about too.
+Held weigh-ins don't move the scale's window. One you claim that the scale
+called a guest has no body fat, because the scale only works that out for people
+it recognizes.
+
+To be asked by notification, go to **Configure → Uncertain weigh-ins and
+scales** and enter your phone's notify action, such as
+`notify.mobile_app_my_phone`. Otherwise use the **Assign measurement** and
+**Dismiss measurement** actions with the `measurement_id` from the event.
+
+If the scale stops recognizing someone, edit their profile (⋮ →
+**Reconfigure**) and enter their current weight.
+
+Each weigh-in fires an `aria_reborn_measurement` event with `status`,
+`measurement_id`, `user` (only when accepted), `weight_kg`, `body_fat_percent`,
+`impedance` and `measured_at`. An answered question fires it again with the new
+status, so automations should act on `status: accepted`.
+
+## Who can use the scale's address
+
+The scale can't log in, and the reply it gets includes each person's name, age,
+sex, height and expected weight. So `/scale/` requests are refused unless they
+come from the local network (not Home Assistant Cloud or a public address) and
+from a scale already known. The first scale is accepted by itself. To add another, turn on
+**Accept other scales** in the same dialog, then off again. The scale uses
+plain HTTP, so this doesn't protect against someone already on your network.
 
 ### Erasing weigh-ins
 
@@ -244,8 +280,8 @@ curl 'http://192.168.240.1/scale/setup?ssid=YourNetwork&custom_password=YourPass
 
 ## Limitations and roadmap
 
-- Guest weigh-ins can't be assigned to a person after the fact yet.
-- The 4 kg matching window is fixed; it could become a setting.
+- Weigh-ins with status `guest` can't be assigned afterwards; only `pending` ones can.
+- The matching limits are fixed (see `matching.py`).
 - Firmware updates are always reported as "none available".
 - Not yet tested against every Aria firmware version. If yours behaves
   differently, please open an issue with debug logs
