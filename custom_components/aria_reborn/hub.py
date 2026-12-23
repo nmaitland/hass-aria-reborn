@@ -583,7 +583,15 @@ class AriaHub:
                 {
                     "title": "Whose weigh-in was this?",
                     "message": f"{measurement.weight_kg:.1f} kg at {when}.",
-                    "data": {"tag": f"aria_reborn_{key}", "actions": actions},
+                    "data": {
+                        "tag": f"aria_reborn_{key}",
+                        "actions": actions,
+                        # Android may hold a normal one back while the phone is idle.
+                        "ttl": 0,
+                        "priority": "high",
+                        "channel": "Weigh-ins",
+                        "importance": "high",
+                    },
                 },
             ),
             "aria_reborn notification",
