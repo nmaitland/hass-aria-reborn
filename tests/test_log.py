@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 import time
 
+from homeassistant.components.logbook.models import LazyEventPartialState, async_event_to_row
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
@@ -186,7 +187,12 @@ async def test_activity(hass: HomeAssistant, hass_client_no_auth) -> None:
     async_describe_events(
         hass, lambda domain, event, describe: describers.update({(domain, event): describe})
     )
-    describe = describers[(DOMAIN, EVENT_MEASUREMENT)]
+
+    def describe(event: Event) -> dict[str, str]:
+        """Describe an event in the form Activity passes it."""
+        row = async_event_to_row(event)
+        return describers[(DOMAIN, EVENT_MEASUREMENT)](LazyEventPartialState(row, {}))
+
     lines = [" ".join(describe(e).values()) for e in events]
     assert lines == [
         f"Guest weighed {29.15:.1f} kg",
@@ -198,9 +204,12 @@ async def test_activity(hass: HomeAssistant, hass_client_no_auth) -> None:
     # One that arrives late shows when it was taken.
     noon = dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0)
     for ago, text in ((timedelta(hours=1), ", weighed at 11:00"), (timedelta(days=1), " 12:00")):
-        data = {**events[0].data, "measured_at": (noon - ago).isoformat()}
-        event = Event(EVENT_MEASUREMENT, data, time_fired_timestamp=noon.timestamp())
+        times = {"measured_at": (noon - ago).isoformat(), "received_at": noon.isoformat()}
+        event = Event(EVENT_MEASUREMENT, {**events[0].data, **times})
         assert describe(event)["message"].endswith(text)
+    # Version 0.5.0 didn't record when it arrived.
+    old = {key: value for key, value in events[0].data.items() if key != "received_at"}
+    assert describe(Event(EVENT_MEASUREMENT, old))["name"] == "Guest"
     # They show up with the scale, and an accepted one with the person.
     device = _scale_device(hass, entry)
     assert {e.data["device_id"] for e in events} == {device.id}

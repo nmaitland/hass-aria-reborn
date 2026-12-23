@@ -33,9 +33,11 @@ def async_describe_events(
             weight += f", {fat:.1f}% body fat"
 
         measured_at = dt_util.parse_datetime(data["measured_at"])
-        if measured_at and event.time_fired - measured_at > LATE:
+        # Activity's events don't have the time they were fired.
+        received_at = dt_util.parse_datetime(data.get("received_at") or data["measured_at"])
+        if measured_at and received_at and received_at - measured_at > LATE:
             local = dt_util.as_local(measured_at)
-            same_day = local.date() == dt_util.as_local(event.time_fired).date()
+            same_day = local.date() == dt_util.as_local(received_at).date()
             weight += local.strftime(", weighed at %H:%M" if same_day else ", weighed %-d %b %H:%M")
 
         if status == Status.ACCEPTED:

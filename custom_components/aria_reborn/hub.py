@@ -457,6 +457,7 @@ class AriaHub:
         self._save_log()
 
         data = self._describe(key, item)
+        data["received_at"] = dt_util.utcnow().isoformat()
         if assigned:
             data["assigned"] = True
         # These let Activity show the weigh-in with the scale and the person.
