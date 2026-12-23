@@ -48,7 +48,7 @@
       },
       "erase": {
         "title": "Erase weigh-ins",
-        "description": "Permanently deletes the chosen weigh-ins from Home Assistant: their history, graph data and current values. User profiles, settings and the scale's Wi-Fi pairing are kept, and new weigh-ins are recorded as usual.\n\nThe scale goes back to expecting each erased person at the weight in their profile. Make sure that weight is current, or the scale may not recognize them.",
+        "description": "Permanently deletes the chosen weigh-ins from Home Assistant: their history, graph data, current values and stored weigh-ins. User profiles, settings and the scale's Wi-Fi pairing are kept, and new weigh-ins are recorded as usual.\n\nThe scale goes back to expecting each erased person at the weight in their profile. Make sure that weight is current, or the scale may not recognize them.",
         "data": {
           "people": "People",
           "scale": "The scale's own sensors",
@@ -56,7 +56,7 @@
         },
         "data_description": {
           "people": "Erase everything recorded for these people.",
-          "scale": "Latest weigh-in, battery and the other readings shown on the scale's device."
+          "scale": "Latest weigh-in, battery and the other readings shown on the scale's device, and stored weigh-ins that aren't credited to anyone."
         }
       },
       "pair": {
@@ -234,11 +234,11 @@
   "services": {
     "assign_measurement": {
       "name": "Assign measurement",
-      "description": "Credits an uncertain weigh-in to a person.",
+      "description": "Credits a stored weigh-in to a person, such as an uncertain one or an earlier guest.",
       "fields": {
         "measurement_id": {
           "name": "Measurement ID",
-          "description": "From the aria_reborn_measurement event."
+          "description": "From Get measurements or the aria_reborn_measurement event."
         },
         "profile": {
           "name": "Person",
@@ -252,7 +252,21 @@
       "fields": {
         "measurement_id": {
           "name": "Measurement ID",
-          "description": "From the aria_reborn_measurement event."
+          "description": "From Get measurements or the aria_reborn_measurement event."
+        }
+      }
+    },
+    "get_measurements": {
+      "name": "Get measurements",
+      "description": "Returns the stored weigh-ins, oldest first, including those of guests.",
+      "fields": {
+        "status": {
+          "name": "Status",
+          "description": "Only weigh-ins with these statuses."
+        },
+        "since": {
+          "name": "Since",
+          "description": "Only weigh-ins from this time on."
         }
       }
     }

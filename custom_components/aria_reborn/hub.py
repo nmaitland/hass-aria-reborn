@@ -36,7 +36,7 @@ from .const import (
     DEFAULT_SCALE_UNIT,
     DOMAIN,
     EVENT_MEASUREMENT,
-    MAX_PENDING,
+    MAX_LOG,
     MAX_SEEN,
     NOTIFICATION_ACTION_EVENT,
     SCALE_UNITS,
@@ -130,8 +130,13 @@ def profile_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, dict[st
 
 
 def readings_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
-    """Storage for known scales, handled measurements and open questions."""
+    """Storage for known scales and handled measurements."""
     return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.readings", private=True)
+
+
+def log_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, dict[str, Any]]]:
+    """Storage for every weigh-in, whoever it was."""
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.weigh_ins", private=True)
 
 
 def measurement_key(mac: str, measurement: Measurement) -> str:
@@ -167,7 +172,10 @@ class AriaHub:
         # MAC address -> the code the scale signs its uploads with.
         self._scales: dict[str, str | None] = {}
         self._seen: list[str] = []
-        self.pending: dict[str, dict[str, Any]] = {}
+        # Every weigh-in by its key, oldest first, so one can be assigned later.
+        self._log_store = log_store(hass, entry.entry_id)
+        self._log_dirty = False
+        self._log: dict[str, dict[str, Any]] = {}
 
     async def async_load(self) -> None:
         """Load stored profile weights."""
@@ -183,7 +191,11 @@ class AriaHub:
         readings = await self._readings_store.async_load() or {}
         self._scales = {mac: None for mac in self.known_scales} | readings.get("scales", {})
         self._seen = readings.get("seen", [])
-        self.pending = readings.get("pending", {})
+        self._log = await self._log_store.async_load() or {}
+        # Version 0.4.0 kept only the open questions.
+        for key, item in readings.get("pending", {}).items():
+            self._log.setdefault(key, item | {"status": Status.PENDING.value})
+            self._save_log()
 
     async def async_unload(self) -> None:
         """Write out learned weights before the entry goes away."""
@@ -192,6 +204,8 @@ class AriaHub:
             self._dirty = False
         if self._readings_dirty:
             await self._readings_store.async_save(self._readings_to_save())
+        if self._log_dirty:
+            await self._log_store.async_save(self._log_to_save())
 
     @callback
     def _save_readings(self) -> None:
@@ -201,7 +215,17 @@ class AriaHub:
     @callback
     def _readings_to_save(self) -> dict[str, Any]:
         self._readings_dirty = False
-        return {"scales": self._scales, "seen": self._seen, "pending": self.pending}
+        return {"scales": self._scales, "seen": self._seen}
+
+    @callback
+    def _save_log(self) -> None:
+        self._log_dirty = True
+        self._log_store.async_delay_save(self._log_to_save, 1)
+
+    @callback
+    def _log_to_save(self) -> dict[str, dict[str, Any]]:
+        self._log_dirty = False
+        return self._log
 
     @callback
     def async_authorize_scale(self, mac: str, auth_code: str | None) -> bool:
@@ -262,13 +286,17 @@ class AriaHub:
             or (include_scales and entity.config_subentry_id is None)
         ]
 
-        erased_ids = {p.user_id for p in self.profiles.values() if p.subentry_id in subentry_ids}
-        self.pending = {
+        # Weigh-ins credited to nobody go with the scale's own data.
+        self._log = {
             key: item
-            for key, item in self.pending.items()
-            if not include_scales and not erased_ids.issuperset(item["candidates"])
+            for key, item in self._log.items()
+            if (
+                item["profile_id"] not in subentry_ids
+                if item.get("profile_id")
+                else not include_scales
+            )
         }
-        self._save_readings()
+        self._save_log()
         for subentry_id in subentry_ids:
             self._last_weights.pop(subentry_id, None)
         await self._store.async_save(self._last_weights)
@@ -350,7 +378,7 @@ class AriaHub:
         # Oldest first, so each person's history grows in order.
         for measurement in sorted(request.measurements, key=lambda m: m.timestamp):
             key = measurement_key(mac, measurement)
-            if key in self._seen:
+            if key in self._seen or key in self._log:
                 _LOGGER.debug("Ignoring measurement %s, which was sent before", key)
                 continue
             self._seen = [*self._seen, key][-MAX_SEEN:]
@@ -364,12 +392,20 @@ class AriaHub:
                 self._histories(measured_at.timestamp()),
                 measurement.user_id or None,
             )
+            self._log[key] = {
+                "mac": mac,
+                "measurement": asdict(measurement),
+                "measured_at": measured_at.isoformat(),
+                "candidates": list(decision.candidates),
+            }
+            while len(self._log) > MAX_LOG:
+                self._log.pop(next(iter(self._log)))
             if decision.status is Status.ACCEPTED:
-                self._accept(key, mac, measurement, measured_at, self.profiles[decision.user_id])
+                self._accept(key, self.profiles[decision.user_id])
                 continue
-            self._fire(key, mac, measurement, measured_at, decision.status, None)
+            self._settle(key, decision.status, None)
             if decision.status is Status.PENDING:
-                self._ask(key, mac, measurement, measured_at, decision)
+                self._ask(key, measurement, measured_at, decision)
 
         scale_reading = ScaleReading(
             measurement=latest.measurement,
@@ -403,43 +439,78 @@ class AriaHub:
         return histories
 
     @callback
-    def _fire(
-        self,
-        key: str,
-        mac: str,
-        measurement: Measurement,
-        measured_at: datetime,
-        status: Status,
-        profile: Profile | None,
+    def _settle(
+        self, key: str, status: Status, profile: Profile | None, assigned: bool = False
     ) -> None:
+        """Record what became of a weigh-in and announce it."""
+        item = self._log[key]
+        measurement = Measurement(**item["measurement"])
         # The scale works out body fat for the person it recognized, so it only
         # applies to them.
         recognized = profile is not None and profile.user_id == measurement.user_id
-        self.hass.bus.async_fire(
-            EVENT_MEASUREMENT,
-            {
-                ATTR_MEASUREMENT_ID: key,
-                "status": status.value,
-                "mac": mac,
-                "user": profile.name if profile else None,
-                "profile_id": profile.subentry_id if profile else None,
-                "weight_kg": measurement.weight_kg,
-                "body_fat_percent": measurement.body_fat_percent if recognized else None,
-                "impedance": measurement.impedance,
-                "measured_at": measured_at.isoformat(),
-            },
+        item |= {
+            "status": status.value,
+            "user": profile.name if profile else None,
+            "profile_id": profile.subentry_id if profile else None,
+            "body_fat_percent": measurement.body_fat_percent if recognized else None,
+        }
+        self._save_log()
+
+        data = self._describe(key, item)
+        if assigned:
+            data["assigned"] = True
+        # These let Activity show the weigh-in with the scale and the person.
+        device = next(
+            (
+                d
+                for d in dr.async_entries_for_config_entry(
+                    dr.async_get(self.hass), self.entry.entry_id
+                )
+                if (DOMAIN, item["mac"]) in d.identifiers
+            ),
+            None,
         )
+        if device:
+            data["device_id"] = device.id
+        if profile and (
+            entity_id := er.async_get(self.hass).async_get_entity_id(
+                "sensor", DOMAIN, f"{profile.subentry_id}_weight"
+            )
+        ):
+            data["entity_id"] = entity_id
+        self.hass.bus.async_fire(EVENT_MEASUREMENT, data)
+
+    @staticmethod
+    def _describe(key: str, item: dict[str, Any]) -> dict[str, Any]:
+        measurement = Measurement(**item["measurement"])
+        return {
+            ATTR_MEASUREMENT_ID: key,
+            "status": item["status"],
+            "mac": item["mac"],
+            "user": item.get("user"),
+            "profile_id": item.get("profile_id"),
+            "weight_kg": measurement.weight_kg,
+            "body_fat_percent": item.get("body_fat_percent"),
+            "impedance": measurement.impedance,
+            "measured_at": item["measured_at"],
+        }
+
+    def weigh_ins(self, statuses: set[str] | None, since: datetime | None) -> list[dict[str, Any]]:
+        """Stored weigh-ins, oldest first."""
+        found = [
+            self._describe(key, item)
+            for key, item in self._log.items()
+            if (not statuses or item["status"] in statuses)
+            and (since is None or datetime.fromisoformat(item["measured_at"]) >= since)
+        ]
+        return sorted(found, key=lambda data: datetime.fromisoformat(data["measured_at"]))
 
     @callback
-    def _accept(
-        self,
-        key: str,
-        mac: str,
-        measurement: Measurement,
-        measured_at: datetime,
-        profile: Profile,
-    ) -> None:
+    def _accept(self, key: str, profile: Profile, assigned: bool = False) -> None:
         """Credit a measurement to a person."""
+        item = self._log[key]
+        measurement = Measurement(**item["measurement"])
+        measured_at = datetime.fromisoformat(item["measured_at"])
         if self._remember_weight(profile, measurement, measured_at):
             shown = measurement
             if measurement.user_id != profile.user_id:
@@ -447,7 +518,7 @@ class AriaHub:
             async_dispatcher_send(
                 self.hass, signal_profile_update(profile.subentry_id), Reading(shown, measured_at)
             )
-        self._fire(key, mac, measurement, measured_at, Status.ACCEPTED, profile)
+        self._settle(key, Status.ACCEPTED, profile, assigned)
 
     @callback
     def _remember_weight(
@@ -457,16 +528,22 @@ class AriaHub:
         previous = self._last_weights.get(profile.subentry_id, {})
         weights = list(previous.get("weights_g") or [])
         impedances = list(previous.get("impedances") or [])
-        usual = median(weights) if weights else profile.initial_weight_g
-        if abs(measurement.weight_g - usual) > NEAR_WEIGHT_G:
-            # Someone confirmed a real change, so compare with the new weight.
-            weights, impedances = [], []
-        weights = [*weights, measurement.weight_g][-HISTORY_LENGTH:]
-        if measurement.impedance > 0:
-            impedances = [*impedances, measurement.impedance][-HISTORY_LENGTH:]
-
         timestamp = measured_at.timestamp()
         newest = not previous or previous["measured_at"] < timestamp
+        usual = median(weights) if weights else profile.initial_weight_g
+        near = abs(measurement.weight_g - usual) <= NEAR_WEIGHT_G
+        if newest:
+            if not near:
+                # Someone confirmed a real change, so compare with the new weight.
+                weights, impedances = [], []
+            weights = [*weights, measurement.weight_g][-HISTORY_LENGTH:]
+            if measurement.impedance > 0:
+                impedances = [*impedances, measurement.impedance][-HISTORY_LENGTH:]
+        elif near:
+            # An older one assigned later: it may fill the history, not replace it.
+            weights = [measurement.weight_g, *weights][-HISTORY_LENGTH:]
+            if measurement.impedance > 0:
+                impedances = [measurement.impedance, *impedances][-HISTORY_LENGTH:]
         self._last_weights[profile.subentry_id] = {
             "weight_g": measurement.weight_g if newest else previous["weight_g"],
             "measured_at": timestamp if newest else previous["measured_at"],
@@ -482,22 +559,11 @@ class AriaHub:
     def _ask(
         self,
         key: str,
-        mac: str,
         measurement: Measurement,
         measured_at: datetime,
         decision: Decision,
     ) -> None:
-        """Keep an uncertain weigh-in until someone says whose it is."""
-        self.pending[key] = {
-            "mac": mac,
-            "measurement": asdict(measurement),
-            "measured_at": measured_at.isoformat(),
-            "candidates": list(decision.candidates),
-        }
-        while len(self.pending) > MAX_PENDING:
-            self.pending.pop(next(iter(self.pending)))
-        self._save_readings()
-
+        """Ask whose an uncertain weigh-in was."""
         target = self.entry.options.get(CONF_NOTIFY_ACTION, "")
         if not target:
             _LOGGER.info("Not sure whose weigh-in %s is; assign it with an action", key)
@@ -547,29 +613,23 @@ class AriaHub:
         return self.hass.bus.async_listen(NOTIFICATION_ACTION_EVENT, answered)
 
     @callback
-    def _take_pending(self, key: str) -> tuple[str, Measurement, datetime]:
-        if (item := self.pending.pop(key, None)) is None:
-            raise ServiceValidationError(f"There is no open question about weigh-in {key}")
-        self._save_readings()
-        return (
-            item["mac"],
-            Measurement(**item["measurement"]),
-            datetime.fromisoformat(item["measured_at"]),
-        )
-
-    @callback
     def async_assign(self, key: str, user_id: int) -> None:
-        """Credit an uncertain weigh-in to a person."""
+        """Credit any stored weigh-in to a person, however long ago it was."""
         if (profile := self.profiles.get(user_id)) is None:
             raise ServiceValidationError("That person has no user profile")
-        mac, measurement, measured_at = self._take_pending(key)
-        self._accept(key, mac, measurement, measured_at, profile)
+        if (item := self._log.get(key)) is None:
+            raise ServiceValidationError(f"There is no weigh-in {key}")
+        owners = {p.subentry_id for p in self.profiles.values()}
+        if item["status"] == Status.ACCEPTED and item.get("profile_id") in owners:
+            raise ServiceValidationError(f"Weigh-in {key} already belongs to {item['user']}")
+        self._accept(key, profile, assigned=True)
 
     @callback
     def async_dismiss(self, key: str) -> None:
         """Record that an uncertain weigh-in was someone else's."""
-        mac, measurement, measured_at = self._take_pending(key)
-        self._fire(key, mac, measurement, measured_at, Status.DISMISSED, None)
+        if self._log.get(key, {}).get("status") != Status.PENDING:
+            raise ServiceValidationError(f"There is no open question about weigh-in {key}")
+        self._settle(key, Status.DISMISSED, None)
 
     @callback
     def _data_to_save(self) -> dict[str, dict[str, Any]]:

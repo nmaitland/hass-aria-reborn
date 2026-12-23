@@ -40,13 +40,15 @@ ATTR_MEASUREMENT_ID: Final = "measurement_id"
 ATTR_PROFILE: Final = "profile"
 SERVICE_ASSIGN: Final = "assign_measurement"
 SERVICE_DISMISS: Final = "dismiss_measurement"
+SERVICE_LIST: Final = "get_measurements"
 
 NOTIFICATION_ACTION_EVENT: Final = "mobile_app_notification_action"
 ACTION_ASSIGN: Final = "ARIA_REBORN_ASSIGN"
 ACTION_DISMISS: Final = "ARIA_REBORN_DISMISS"
 
 MAX_SEEN: Final = 200
-MAX_PENDING: Final = 20
+# Weigh-ins kept so they can be assigned later: decades of daily use.
+MAX_LOG: Final = 20000
 
 CONF_USER_ID: Final = "user_id"
 CONF_SCALE_NAME: Final = "scale_name"

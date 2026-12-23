@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import dt as dt_util
 import voluptuous as vol
 
 from .const import (
@@ -17,9 +18,11 @@ from .const import (
     DOMAIN,
     SERVICE_ASSIGN,
     SERVICE_DISMISS,
+    SERVICE_LIST,
 )
 from .http import AriaRegisterView, AriaUploadView, AriaValidateView
-from .hub import AriaHub, profile_store, readings_store
+from .hub import AriaHub, log_store, profile_store, readings_store
+from .matching import Status
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
 
@@ -29,7 +32,7 @@ type AriaConfigEntry = ConfigEntry[AriaHub]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the actions for uncertain weigh-ins."""
+    """Register the actions for stored weigh-ins."""
 
     def hub() -> AriaHub:
         entries = hass.config_entries.async_loaded_entries(DOMAIN)
@@ -48,6 +51,24 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async def dismiss(call: ServiceCall) -> None:
         hub().async_dismiss(call.data[ATTR_MEASUREMENT_ID])
 
+    async def list_measurements(call: ServiceCall) -> ServiceResponse:
+        since = call.data.get("since")
+        if since is not None:
+            since = dt_util.as_utc(since)
+        return {"measurements": hub().weigh_ins(set(call.data.get("status", [])), since)}
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_LIST,
+        list_measurements,
+        vol.Schema(
+            {
+                vol.Optional("status"): vol.All(cv.ensure_list, [vol.In(list(map(str, Status)))]),
+                vol.Optional("since"): cv.datetime,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_ASSIGN,
@@ -95,6 +116,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: AriaConfigEntry) -> Non
     """Delete stored data when the integration is removed."""
     await profile_store(hass, entry.entry_id).async_remove()
     await readings_store(hass, entry.entry_id).async_remove()
+    await log_store(hass, entry.entry_id).async_remove()
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: AriaConfigEntry) -> None:

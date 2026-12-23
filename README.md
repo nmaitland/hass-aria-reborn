@@ -193,7 +193,7 @@ impedance (once there are 3 to compare with):
 | --- | --- | --- |
 | `accepted` | Within 2 kg of the median, and impedance within 15% | Updates the person's sensors, even if the scale said guest |
 | `pending` | One of them doesn't fit, or it could be two people | Held until someone answers |
-| `guest` | Fits nobody | Only the scale's own sensors change |
+| `guest` | Fits nobody | Only the scale's own sensors change; can be assigned later |
 | `dismissed` | You answered "Someone else" | Nothing |
 
 A weigh-in the scale credited to someone is never dropped without asking. If
@@ -214,6 +214,14 @@ Each weigh-in fires an `aria_reborn_measurement` event with `status`,
 `measurement_id`, `user` (only when accepted), `weight_kg`, `body_fat_percent`,
 `impedance` and `measured_at`. An answered question fires it again with the new
 status, so automations should act on `status: accepted`.
+
+### Finding and assigning earlier weigh-ins
+
+Every weigh-in is kept (the last 20,000) and appears in Home Assistant's
+**Activity**, for guests too. The **Get measurements** action lists them, by
+status or date, and **Assign measurement** credits one to a person. So you can
+add someone's profile later and then give them the weigh-ins recorded as guest.
+Assign them oldest first.
 
 ## Who can use the scale's address
 
@@ -280,7 +288,9 @@ curl 'http://192.168.240.1/scale/setup?ssid=YourNetwork&custom_password=YourPass
 
 ## Limitations and roadmap
 
-- Weigh-ins with status `guest` can't be assigned afterwards; only `pending` ones can.
+- An `accepted` weigh-in can't be moved to someone else.
+- Assigning an old weigh-in doesn't add it to the sensor's graph at its original time;
+  the event and the stored weigh-in keep that time.
 - The matching limits are fixed (see `matching.py`).
 - Firmware updates are always reported as "none available".
 - Not yet tested against every Aria firmware version. If yours behaves

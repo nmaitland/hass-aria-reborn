@@ -14,3 +14,17 @@ dismiss_measurement:
       required: true
       selector:
         text:
+get_measurements:
+  fields:
+    status:
+      selector:
+        select:
+          multiple: true
+          options:
+            - accepted
+            - pending
+            - guest
+            - dismissed
+    since:
+      selector:
+        datetime:
