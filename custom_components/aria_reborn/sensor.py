@@ -9,6 +9,7 @@ from datetime import datetime
 from homeassistant.components.sensor import (
     RestoreSensor,
     SensorDeviceClass,
+    SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
@@ -17,6 +18,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import AriaConfigEntry
 from .const import (
@@ -25,8 +27,10 @@ from .const import (
     SIGNAL_NEW_SCALE,
     signal_profile_update,
     signal_scale_update,
+    signal_weigh_in,
 )
-from .hub import Profile, Reading, ScaleReading
+from .hub import AriaHub, Profile, Reading, ScaleReading
+from .matching import Status
 
 type Value = float | int | datetime | None
 
@@ -143,6 +147,7 @@ async def async_setup_entry(
     @callback
     def add_scale(mac: str) -> None:
         async_add_entities(ScaleSensor(mac, description) for description in SCALE_SENSORS)
+        async_add_entities([LatestWeighInSensor(hub, mac)])
 
     for mac in hub.known_scales:
         add_scale(mac)
@@ -196,6 +201,51 @@ class ScaleSensor(_AriaSensor):
     def _value(self, reading: Reading) -> Value:
         assert isinstance(reading, ScaleReading)
         return self.entity_description.value_fn(reading)
+
+
+class LatestWeighInSensor(SensorEntity):
+    """The latest weigh-in in words.
+
+    Activity leaves out sensors with a unit, so this is what shows who weighed
+    what there.
+    """
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_translation_key = "latest_weigh_in"
+
+    def __init__(self, hub: AriaHub, mac: str) -> None:
+        """Initialize the sensor."""
+        self._hub = hub
+        self._mac = mac
+        self._attr_unique_id = f"{mac}_latest_weigh_in"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, mac)})
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the stored weigh-ins."""
+        for signal in (signal_weigh_in(self._mac), SIGNAL_ERASED):
+            self.async_on_remove(async_dispatcher_connect(self.hass, signal, self._changed))
+
+    @callback
+    def _changed(self, *_: object) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> str | None:
+        """Who weighed what, and when."""
+        if (data := self._hub.latest_weigh_in(self._mac)) is None:
+            return None
+        who = {
+            Status.PENDING: "Not sure who",
+            Status.GUEST: "Guest",
+            Status.DISMISSED: "Someone else",
+        }.get(data["status"]) or data["user"]
+        text = f"{who}: {data['weight_kg']:.1f} kg"
+        if (fat := data["body_fat_percent"]) is not None:
+            text += f", {fat:.1f}% body fat"
+        at = dt_util.as_local(datetime.fromisoformat(data["measured_at"]))
+        # The time also makes a repeat of the same weight show up as a new one.
+        return f"{text} ({at:%-d %b %H:%M:%S})"
 
 
 class ProfileSensor(_AriaSensor):

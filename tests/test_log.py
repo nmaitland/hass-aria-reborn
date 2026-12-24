@@ -215,3 +215,46 @@ async def test_activity(hass: HomeAssistant, hass_client_no_auth) -> None:
     assert {e.data["device_id"] for e in events} == {device.id}
     assert events[1].data["entity_id"] == "sensor.alex_weight"
     assert "entity_id" not in events[0].data
+
+
+async def test_latest_weigh_in_in_words(hass: HomeAssistant, hass_client_no_auth) -> None:
+    entry = await _setup(hass, profiles=[_profile("Alex", 1, 76_700)])
+    client = await hass_client_no_auth()
+    now = int(time.time())
+    seen: list[str] = []
+    entity_id = "sensor.aria_0a1b2c_latest_weigh_in"
+
+    def words() -> str:
+        return hass.states.get(entity_id).state.split(" (")[0]
+
+    for row in [
+        (2, 0, 29_150, now - 50, 0, 0, 0, 0),
+        (2, 500, 76_500, now - 40, 1, 15_700, 900, 15_700),
+        (2, 500, 76_500, now - 30, 1, 15_700, 900, 15_700),
+        (2, 420, 79_300, now - 20, 1, 12_300, 900, 12_300),
+    ]:
+        await client.post("/scale/upload", data=make_upload([row], scale_timestamp=now))
+        await hass.async_block_till_done()
+        seen.append(hass.states.get(entity_id).state)
+    assert [text.split(" (")[0] for text in seen] == [
+        f"Guest: {29.15:.1f} kg",
+        "Alex: 76.5 kg, 15.7% body fat",
+        "Alex: 76.5 kg, 15.7% body fat",
+        "Not sure who: 79.3 kg",
+    ]
+    assert len(set(seen)) == 4
+
+    key = (await _list(hass, status="pending"))[0]["measurement_id"]
+    await hass.services.async_call(
+        DOMAIN, "dismiss_measurement", {"measurement_id": key}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert words() == "Someone else: 79.3 kg"
+    # It's there again after a restart, and gone once erased.
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert words() == "Someone else: 79.3 kg"
+    hub = entry.runtime_data
+    await hub.async_erase({hub.profiles[1].subentry_id}, include_scales=True)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "unknown"

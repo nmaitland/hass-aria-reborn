@@ -169,6 +169,9 @@
       },
       "last_measurement": {
         "name": "Last measurement"
+      },
+      "latest_weigh_in": {
+        "name": "Latest weigh-in"
       }
     }
   },

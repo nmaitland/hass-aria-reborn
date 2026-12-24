@@ -66,6 +66,11 @@ WEIGHT_TOLERANCE_G: Final = 4000
 STORAGE_VERSION: Final = 1
 
 
+def signal_weigh_in(mac: str) -> str:
+    """Return the dispatcher signal for a new or changed weigh-in on one scale."""
+    return f"{DOMAIN}_weigh_in_{mac}"
+
+
 def signal_profile_update(subentry_id: str) -> str:
     """Return the dispatcher signal for new weigh-ins of one user profile."""
     return f"{DOMAIN}_profile_{subentry_id}"

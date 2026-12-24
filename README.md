@@ -19,7 +19,8 @@ uploads to you instead.
 - **Multiple people:** add a user profile for each person. The scale works out
   who stepped on it, and each person's weight, body fat, BMI and last weigh-in
   are grouped under a device with their name.
-- Scale sensors for the latest weigh-in (whoever it was) and battery, plus
+- Scale sensors for the latest weigh-in (whoever it was, also in words, such as
+  "Guest: 72.4 kg") and battery, plus
   impedance as a disabled diagnostic sensor
 - An `aria_reborn_measurement` event for every weigh-in, including ones the
   scale stored while it was offline

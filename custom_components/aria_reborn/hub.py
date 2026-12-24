@@ -48,6 +48,7 @@ from .const import (
     profile_device_id,
     signal_profile_update,
     signal_scale_update,
+    signal_weigh_in,
 )
 from .matching import (
     HISTORY_LENGTH,
@@ -284,6 +285,8 @@ class AriaHub:
             for entity in er.async_entries_for_config_entry(registry, self.entry.entry_id)
             if entity.config_subentry_id in subentry_ids
             or (include_scales and entity.config_subentry_id is None)
+            # It names whoever stepped on the scale.
+            or (subentry_ids and entity.unique_id.endswith("_latest_weigh_in"))
         ]
 
         # Weigh-ins credited to nobody go with the scale's own data.
@@ -480,6 +483,7 @@ class AriaHub:
         ):
             data["entity_id"] = entity_id
         self.hass.bus.async_fire(EVENT_MEASUREMENT, data)
+        async_dispatcher_send(self.hass, signal_weigh_in(item["mac"]))
 
     @staticmethod
     def _describe(key: str, item: dict[str, Any]) -> dict[str, Any]:
@@ -495,6 +499,14 @@ class AriaHub:
             "impedance": measurement.impedance,
             "measured_at": item["measured_at"],
         }
+
+    def latest_weigh_in(self, mac: str) -> dict[str, Any] | None:
+        """The most recent stored weigh-in on one scale."""
+        items = [(key, i) for key, i in self._log.items() if i["mac"] == mac and "status" in i]
+        if not items:
+            return None
+        key, item = max(items, key=lambda pair: datetime.fromisoformat(pair[1]["measured_at"]))
+        return self._describe(key, item)
 
     def weigh_ins(self, statuses: set[str] | None, since: datetime | None) -> list[dict[str, Any]]:
         """Stored weigh-ins, oldest first."""
