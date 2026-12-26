@@ -43,6 +43,17 @@ class Unit(IntEnum):
     KILOGRAMS = 2
 
 
+def format_weight(weight_kg: float, unit: Unit) -> str:
+    """Write a weight in the unit the scale shows."""
+    if unit is Unit.KILOGRAMS:
+        return f"{weight_kg:.1f} kg"
+    pounds = round(weight_kg * 2.20462262, 1)
+    if unit is Unit.POUNDS:
+        return f"{pounds:.1f} lb"
+    stone = int(pounds // 14)
+    return f"{stone} st {pounds - stone * 14:.1f} lb"
+
+
 class Status(IntEnum):
     """Configuration status sent back to the scale."""
 

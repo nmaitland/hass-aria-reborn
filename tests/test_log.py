@@ -5,14 +5,19 @@ from __future__ import annotations
 from datetime import timedelta
 import time
 
+from homeassistant.components import persistent_notification
 from homeassistant.components.logbook.models import LazyEventPartialState, async_event_to_row
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import async_capture_events
+from pytest_homeassistant_custom_component.common import async_capture_events, async_mock_service
 
-from custom_components.aria_reborn.const import DOMAIN, EVENT_MEASUREMENT
+from custom_components.aria_reborn.const import (
+    CONF_NOTIFY_ACTION,
+    DOMAIN,
+    EVENT_MEASUREMENT,
+)
 from custom_components.aria_reborn.hub import log_store, readings_store
 from custom_components.aria_reborn.logbook import async_describe_events
 
@@ -164,7 +169,7 @@ async def test_log_is_kept_upgraded_and_erased(
 
 
 async def test_activity(hass: HomeAssistant, hass_client_no_auth) -> None:
-    entry = await _setup(hass, profiles=[_profile("Alex", 1, 76_700)])
+    entry = await _setup(hass, unit="kg", profiles=[_profile("Alex", 1, 76_700)])
     await hass.async_block_till_done()
     events = async_capture_events(hass, EVENT_MEASUREMENT)
     client = await hass_client_no_auth()
@@ -218,7 +223,7 @@ async def test_activity(hass: HomeAssistant, hass_client_no_auth) -> None:
 
 
 async def test_latest_weigh_in_in_words(hass: HomeAssistant, hass_client_no_auth) -> None:
-    entry = await _setup(hass, profiles=[_profile("Alex", 1, 76_700)])
+    entry = await _setup(hass, unit="kg", profiles=[_profile("Alex", 1, 76_700)])
     client = await hass_client_no_auth()
     now = int(time.time())
     seen: list[str] = []
@@ -258,3 +263,70 @@ async def test_latest_weigh_in_in_words(hass: HomeAssistant, hass_client_no_auth
     await hub.async_erase({hub.profiles[1].subentry_id}, include_scales=True)
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "unknown"
+
+
+def _questions(hass: HomeAssistant) -> dict[str, str]:
+    notices = hass.data.get(persistent_notification.DOMAIN, {})
+    return {key: n["message"] for key, n in notices.items() if key.startswith(DOMAIN)}
+
+
+async def test_question_stays_until_answered(hass: HomeAssistant, hass_client_no_auth) -> None:
+    entry = await _setup(hass, unit="kg", profiles=[_profile("Alex", 1, 76_700)])
+    client = await hass_client_no_auth()
+    now = int(time.time())
+    rows = [
+        (2, 0, 29_150, now - 40, 0, 0, 0, 0),
+        (2, 500, 76_500, now - 30, 1, 15_700, 900, 15_700),
+        (2, 420, 79_300, now - 20, 1, 12_300, 900, 12_300),
+        (2, 420, 79_400, now - 10, 1, 12_300, 900, 12_300),
+    ]
+    await client.post("/scale/upload", data=make_upload(rows, scale_timestamp=now))
+    await hass.async_block_till_done()
+    # Only the uncertain ones are asked about, even without a notify action.
+    first, second = [m["measurement_id"] for m in await _list(hass, status="pending")]
+    questions = _questions(hass)
+    assert questions.keys() == {f"{DOMAIN}_{first}", f"{DOMAIN}_{second}"}
+    assert questions[f"{DOMAIN}_{first}"].startswith("79.3 kg on ")
+    assert "Maybe Alex." in questions[f"{DOMAIN}_{first}"]
+    assert first in questions[f"{DOMAIN}_{first}"]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert _questions(hass) == {}
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _questions(hass) == questions
+
+    await hass.services.async_call(
+        DOMAIN, "dismiss_measurement", {"measurement_id": first}, blocking=True
+    )
+    assert _questions(hass).keys() == {f"{DOMAIN}_{second}"}
+    await entry.runtime_data.async_erase(set(), include_scales=True)
+    assert _questions(hass) == {}
+
+
+@pytest.mark.parametrize(
+    ("unit", "weight"), [("kg", "79.3 kg"), ("lb", "174.8 lb"), ("st", "12 st 6.8 lb")]
+)
+async def test_text_uses_the_scales_unit(
+    hass: HomeAssistant, hass_client_no_auth, unit: str, weight: str
+) -> None:
+    entry = await _setup(hass, unit=unit, profiles=[_profile("Alex", 1, 76_700)])
+    sent = async_mock_service(hass, "notify", "mobile_app_phone")
+    options = {CONF_NOTIFY_ACTION: "notify.mobile_app_phone"}
+    hass.config_entries.async_update_entry(entry, options={**entry.options, **options})
+    await hass.async_block_till_done()
+    events = async_capture_events(hass, EVENT_MEASUREMENT)
+    client = await hass_client_no_auth()
+    now = int(time.time())
+    row = (2, 420, 79_300, now - 20, 1, 12_300, 900, 12_300)
+    await client.post("/scale/upload", data=make_upload([row], scale_timestamp=now))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert sent[0].data["message"].startswith(f"{weight} at ")
+    assert [m.split(" on ")[0] for m in _questions(hass).values()] == [weight]
+    state = hass.states.get("sensor.aria_0a1b2c_latest_weigh_in").state
+    assert state.startswith(f"Not sure who: {weight} (")
+    describers = {}
+    async_describe_events(hass, lambda *args: describers.update({args[1]: args[2]}))
+    row = async_event_to_row(events[0])
+    event = LazyEventPartialState(row, {})
+    assert describers[EVENT_MEASUREMENT](event)["message"] == weight

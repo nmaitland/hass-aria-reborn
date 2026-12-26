@@ -99,6 +99,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AriaConfigEntry) -> bool
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(hub.async_listen_for_answers())
+    hub.async_show_questions()
     # Adding, editing or removing a user profile reloads the entry.
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True

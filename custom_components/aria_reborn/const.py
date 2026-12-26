@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Final
+from collections.abc import Mapping
+from typing import Any, Final
 
 from .protocol import Unit
 
@@ -22,6 +23,11 @@ SIGNAL_NEW_SCALE: Final = f"{DOMAIN}_new_scale"
 # Sent with the entity ids whose values were erased.
 SIGNAL_ERASED: Final = f"{DOMAIN}_erased"
 DATA_VIEWS_REGISTERED: Final = f"{DOMAIN}_views_registered"
+
+
+def scale_unit(options: Mapping[str, Any]) -> Unit:
+    """Return the unit chosen for the scale's display."""
+    return SCALE_UNITS[options.get(CONF_SCALE_UNIT, DEFAULT_SCALE_UNIT)]
 
 
 def signal_scale_update(mac: str) -> str:

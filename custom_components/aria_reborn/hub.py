@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
 import hashlib
@@ -12,6 +12,7 @@ from statistics import median
 import time
 from typing import Any
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
@@ -30,22 +31,20 @@ from .const import (
     CONF_HEIGHT_MM,
     CONF_NOTIFY_ACTION,
     CONF_SCALE_NAME,
-    CONF_SCALE_UNIT,
     CONF_USER_ID,
     CONF_WEIGHT_G,
-    DEFAULT_SCALE_UNIT,
     DOMAIN,
     EVENT_MEASUREMENT,
     MAX_LOG,
     MAX_SEEN,
     NOTIFICATION_ACTION_EVENT,
-    SCALE_UNITS,
     SIGNAL_ERASED,
     SIGNAL_NEW_SCALE,
     STORAGE_VERSION,
     SUBENTRY_PROFILE,
     WEIGHT_TOLERANCE_G,
     profile_device_id,
+    scale_unit,
     signal_profile_update,
     signal_scale_update,
     signal_weigh_in,
@@ -58,7 +57,14 @@ from .matching import (
     Status,
     decide,
 )
-from .protocol import Gender, Measurement, ScaleUser, UploadRequest, build_upload_response
+from .protocol import (
+    Gender,
+    Measurement,
+    ScaleUser,
+    UploadRequest,
+    build_upload_response,
+    format_weight,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -200,6 +206,7 @@ class AriaHub:
 
     async def async_unload(self) -> None:
         """Write out learned weights before the entry goes away."""
+        self._withdraw_questions(k for k, i in self._log.items() if i["status"] == Status.PENDING)
         if self._dirty:
             await self._store.async_save(self._last_weights)
             self._dirty = False
@@ -290,7 +297,7 @@ class AriaHub:
         ]
 
         # Weigh-ins credited to nobody go with the scale's own data.
-        self._log = {
+        kept = {
             key: item
             for key, item in self._log.items()
             if (
@@ -299,6 +306,8 @@ class AriaHub:
                 else not include_scales
             )
         }
+        self._withdraw_questions(self._log.keys() - kept.keys())
+        self._log = kept
         self._save_log()
         for subentry_id in subentry_ids:
             self._last_weights.pop(subentry_id, None)
@@ -419,10 +428,9 @@ class AriaHub:
         )
         async_dispatcher_send(self.hass, signal_scale_update(mac), scale_reading)
 
-        unit = SCALE_UNITS[self.entry.options.get(CONF_SCALE_UNIT, DEFAULT_SCALE_UNIT)]
         return build_upload_response(
             timestamp=int(time.time()),
-            unit=unit,
+            unit=scale_unit(self.entry.options),
             users=self.scale_users(dt_util.now().date()),
         )
 
@@ -458,6 +466,8 @@ class AriaHub:
             "body_fat_percent": measurement.body_fat_percent if recognized else None,
         }
         self._save_log()
+        if status is not Status.PENDING:
+            self._withdraw_questions([key])
 
         data = self._describe(key, item)
         data["received_at"] = dt_util.utcnow().isoformat()
@@ -577,9 +587,9 @@ class AriaHub:
         decision: Decision,
     ) -> None:
         """Ask whose an uncertain weigh-in was."""
+        self._show_question(key)
         target = self.entry.options.get(CONF_NOTIFY_ACTION, "")
         if not target:
-            _LOGGER.info("Not sure whose weigh-in %s is; assign it with an action", key)
             return
         people = [self.profiles[uid] for uid in decision.candidates]
         when = dt_util.as_local(measured_at).strftime("%H:%M")
@@ -594,7 +604,7 @@ class AriaHub:
                 target,
                 {
                     "title": "Whose weigh-in was this?",
-                    "message": f"{measurement.weight_kg:.1f} kg at {when}.",
+                    "message": f"{self.format_weight(measurement.weight_kg)} at {when}.",
                     "data": {
                         "tag": f"aria_reborn_{key}",
                         "actions": actions,
@@ -608,6 +618,39 @@ class AriaHub:
             ),
             "aria_reborn notification",
         )
+
+    def format_weight(self, weight_kg: float) -> str:
+        """Write a weight in the unit the scale shows."""
+        return format_weight(weight_kg, scale_unit(self.entry.options))
+
+    @callback
+    def async_show_questions(self) -> None:
+        """Show the open questions again after a restart."""
+        for key, item in self._log.items():
+            if item["status"] == Status.PENDING:
+                self._show_question(key)
+
+    @callback
+    def _show_question(self, key: str) -> None:
+        """Keep a question in Home Assistant's notifications until it's answered."""
+        item = self._log[key]
+        weight = self.format_weight(Measurement(**item["measurement"]).weight_kg)
+        at = dt_util.as_local(datetime.fromisoformat(item["measured_at"]))
+        names = [self.profiles[uid].name for uid in item["candidates"] if uid in self.profiles]
+        maybe = f" Maybe {' or '.join(names)}." if names else ""
+        persistent_notification.async_create(
+            self.hass,
+            f"{weight} on {at:%-d %b at %H:%M}.{maybe}\n\n"
+            "Answer with the **Assign measurement** or **Dismiss measurement** action. "
+            f"The measurement ID is `{key}`.",
+            title="Whose weigh-in was this?",
+            notification_id=f"{DOMAIN}_{key}",
+        )
+
+    @callback
+    def _withdraw_questions(self, keys: Iterable[str]) -> None:
+        for key in keys:
+            persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{key}")
 
     async def _async_notify(self, target: str, data: dict[str, Any]) -> None:
         domain, _, service = target.partition(".")

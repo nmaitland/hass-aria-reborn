@@ -10,8 +10,9 @@ from homeassistant.components.logbook import LOGBOOK_ENTRY_MESSAGE, LOGBOOK_ENTR
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, EVENT_MEASUREMENT
+from .const import DOMAIN, EVENT_MEASUREMENT, scale_unit
 from .matching import Status
+from .protocol import format_weight
 
 # A weigh-in that arrived later than this also shows when it was taken.
 LATE = timedelta(minutes=5)
@@ -28,7 +29,8 @@ def async_describe_events(
     def describe(event: Event) -> dict[str, str]:
         data: dict[str, Any] = event.data
         status = data.get("status")
-        weight = f"{data['weight_kg']:.1f} kg"
+        entry = next(iter(hass.config_entries.async_entries(DOMAIN)), None)
+        weight = format_weight(data["weight_kg"], scale_unit(entry.options if entry else {}))
         if (fat := data.get("body_fat_percent")) is not None:
             weight += f", {fat:.1f}% body fat"
 

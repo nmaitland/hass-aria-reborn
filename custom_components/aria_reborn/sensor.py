@@ -240,7 +240,7 @@ class LatestWeighInSensor(SensorEntity):
             Status.GUEST: "Guest",
             Status.DISMISSED: "Someone else",
         }.get(data["status"]) or data["user"]
-        text = f"{who}: {data['weight_kg']:.1f} kg"
+        text = f"{who}: {self._hub.format_weight(data['weight_kg'])}"
         if (fat := data["body_fat_percent"]) is not None:
             text += f", {fat:.1f}% body fat"
         at = dt_util.as_local(datetime.fromisoformat(data["measured_at"]))

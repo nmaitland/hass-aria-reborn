@@ -1,9 +1,8 @@
 # Aria Reborn
 
-> A modified copy of [domesticatedviking/hass-aria-reborn](https://github.com/domesticatedviking/hass-aria-reborn)
-> (MIT license). It adds: checking whose weigh-in it was, asking when unsure,
-> ignoring repeated uploads, and accepting only your own scale on your own
-> network. The two apps are unchanged.
+> A fork of [domesticatedviking/hass-aria-reborn](https://github.com/domesticatedviking/hass-aria-reborn).
+> It checks whose weigh-in it was, keeps every weigh-in and only accepts known
+> scales. The two apps are unchanged.
 
 A Home Assistant integration that keeps the **1st generation Fitbit Aria**
 Wi-Fi scale working without Fitbit's servers. Weigh-ins go straight to Home
@@ -19,8 +18,9 @@ uploads to you instead.
 - **Multiple people:** add a user profile for each person. The scale works out
   who stepped on it, and each person's weight, body fat, BMI and last weigh-in
   are grouped under a device with their name.
-- Scale sensors for the latest weigh-in (whoever it was, also in words, such as
-  "Guest: 72.4 kg") and battery, plus
+- **Checks whose weigh-in it was**, and asks you when it isn't sure
+- Keeps every weigh-in, so you can assign a guest's to someone later
+- Scale sensors for the latest weigh-in (whoever it was) and battery, plus
   impedance as a disabled diagnostic sensor
 - An `aria_reborn_measurement` event for every weigh-in, including ones the
   scale stored while it was offline
@@ -65,7 +65,7 @@ add the repository as a custom repository in HACS instead.)
 ### Marketplace
 
 1. Go to **Settings → Marketplace** and choose **Add from link**.
-2. Enter `https://github.com/domesticatedviking/hass-aria-reborn` and select
+2. Enter `https://github.com/nmaitland/hass-aria-reborn` and select
    **Add**. If asked for the type, choose **Integration**. Adding a custom
    repository asks you to connect GitHub the first time.
 3. Install **Aria Reborn** and restart Home Assistant.
@@ -94,10 +94,10 @@ the internet.
 
 1. Add this repository to the app store:
 
-   [![Add repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fdomesticatedviking%2Fhass-aria-reborn)
+   [![Add repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fnmaitland%2Fhass-aria-reborn)
 
    Or open **Apps**, go to its store, choose **⋮ → Repositories** and add
-   `https://github.com/domesticatedviking/hass-aria-reborn`. Then choose
+   `https://github.com/nmaitland/hass-aria-reborn`. Then choose
    **⋮ → Check for updates**; the apps appear near the bottom of the store.
 2. Install **Aria Reborn Wi-Fi Bridge** and follow its **Documentation**
    tab: set your country and start it.
@@ -186,52 +186,44 @@ count as a guest.
 4 kg (about 9 lb) of a person's last weigh-in is credited to them, and
 Aria Reborn moves that window as their weight changes.
 
-**How Aria Reborn checks:** a visitor of similar weight would pass as you, so
-each weigh-in is compared with your last 7 accepted ones, by weight and by
-impedance (once there are 3 to compare with):
+**How Aria Reborn checks:** it compares each weigh-in with your last 7, by
+weight and impedance. The result is the weigh-in's status:
 
-| Status | When | What happens |
-| --- | --- | --- |
-| `accepted` | Within 2 kg of the median, and impedance within 15% | Updates the person's sensors, even if the scale said guest |
-| `pending` | One of them doesn't fit, or it could be two people | Held until someone answers |
-| `guest` | Fits nobody | Only the scale's own sensors change; can be assigned later |
-| `dismissed` | You answered "Someone else" | Nothing |
+| Status | Meaning |
+| --- | --- |
+| `accepted` | Within 2 kg and 15% impedance of your usual. Your sensors update. |
+| `pending` | Close, but not a clear match. You're asked whose it was. |
+| `guest` | Fits nobody. Only the scale's sensors update. |
+| `dismissed` | You answered that it was someone else. |
 
-A weigh-in the scale credited to someone is never dropped without asking. If
-you were away for over 14 days, a change of up to 8 kg is asked about too.
-Held weigh-ins don't move the scale's window. One you claim that the scale
-called a guest has no body fat, because the scale only works that out for people
-it recognizes.
+After more than 14 days without a weigh-in, a change of up to 8 kg is asked
+about instead of counting as a guest.
 
-To be asked by notification, go to **Configure → Uncertain weigh-ins and
-scales** and enter your phone's notify action, such as
-`notify.mobile_app_my_phone`. Otherwise use the **Assign measurement** and
-**Dismiss measurement** actions with the `measurement_id` from the event.
+If the scale stops recognizing someone (after a big weight change, for
+example), edit their profile (⋮ → **Reconfigure**) and enter their current
+weight.
 
-If the scale stops recognizing someone, edit their profile (⋮ →
-**Reconfigure**) and enter their current weight.
+Each weigh-in also fires an `aria_reborn_measurement` event with its `status`
+and the person's name (`user`, or `null` if nobody's), so you can build
+automations. It fires again when you answer a question, so act on
+`status: accepted`.
 
-Each weigh-in fires an `aria_reborn_measurement` event with `status`,
-`measurement_id`, `user` (only when accepted), `weight_kg`, `body_fat_percent`,
-`impedance` and `measured_at`. An answered question fires it again with the new
-status, so automations should act on `status: accepted`.
+### Answering questions
 
-### Finding and assigning earlier weigh-ins
+A question appears in Home Assistant's notifications and stays until it's
+answered. Use the **Assign measurement** or **Dismiss measurement** action with
+the measurement ID it shows.
 
-Every weigh-in is kept (the last 20,000) and appears in Home Assistant's
-**Activity**, for guests too. The **Get measurements** action lists them, by
-status or date, and **Assign measurement** credits one to a person. So you can
-add someone's profile later and then give them the weigh-ins recorded as guest.
-Assign them oldest first.
+To answer from your phone instead, go to **Configure → Uncertain weigh-ins and
+scales** and enter its notify action, such as `notify.mobile_app_my_phone`. The
+buttons need the Home Assistant app.
 
-## Who can use the scale's address
+### Assigning earlier weigh-ins
 
-The scale can't log in, and the reply it gets includes each person's name, age,
-sex, height and expected weight. So `/scale/` requests are refused unless they
-come from the local network (not Home Assistant Cloud or a public address) and
-from a scale already known. The first scale is accepted by itself. To add another, turn on
-**Accept other scales** in the same dialog, then off again. The scale uses
-plain HTTP, so this doesn't protect against someone already on your network.
+The last 20,000 weigh-ins are kept, including guests', and each one is listed in
+**Activity**. To give someone their earlier weigh-ins, add their profile, find
+the weigh-ins with the **Get measurements** action, and use **Assign
+measurement** on each, oldest first.
 
 ### Erasing weigh-ins
 
@@ -240,10 +232,19 @@ select the gear icon next to **Fitbit Aria**, and choose **Erase weigh-ins**.
 Pick the people (and optionally the scale's own sensors), turn on the
 confirmation switch and select **Submit**.
 
-This permanently deletes their history, graph data and current values from
-Home Assistant. Profiles, settings and the scale's Wi-Fi pairing are kept, and
+This permanently deletes their history, graph data, current values and stored
+weigh-ins from Home Assistant. Profiles, settings and the scale's Wi-Fi pairing are kept, and
 new weigh-ins are recorded as usual. The scale goes back to expecting each
 erased person at the weight in their profile, so check that it's current.
+
+## Adding another scale
+
+The first scale is accepted automatically. After that, uploads from unknown
+scales are refused, because the reply contains your profiles. To add one, turn
+on **Configure → Uncertain weigh-ins and scales → Accept other scales**, step on
+it, then turn the setting off again.
+
+Uploads from outside your local network are always refused.
 
 ## Changing the scale's Wi-Fi network
 
@@ -289,10 +290,10 @@ curl 'http://192.168.240.1/scale/setup?ssid=YourNetwork&custom_password=YourPass
 
 ## Limitations and roadmap
 
-- An `accepted` weigh-in can't be moved to someone else.
-- Assigning an old weigh-in doesn't add it to the sensor's graph at its original time;
-  the event and the stored weigh-in keep that time.
-- The matching limits are fixed (see `matching.py`).
+- An accepted weigh-in can't be moved to someone else yet.
+- Assigned weigh-ins don't appear in graphs at their original time.
+- The matching limits are fixed; they could become settings.
+- Body fat is missing if the scale didn't recognize the person.
 - Firmware updates are always reported as "none available".
 - Not yet tested against every Aria firmware version. If yours behaves
   differently, please open an issue with debug logs
